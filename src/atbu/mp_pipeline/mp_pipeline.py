@@ -639,7 +639,9 @@ class PipelineWorkItem:
 
         if ex is not None:
             self.append_exception(ex)
-        if wi.is_failed:
+        # When ex is not None, wi is this instance, whose exceptions already
+        # include ex (above).
+        if wi is not self and wi.is_failed:
             if self.exceptions is None:
                 self.exceptions = list[Exception]()
             self.exceptions.extend(wi.exceptions)

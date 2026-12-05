@@ -282,6 +282,20 @@ def test_pipe_io_connection_closed_before_eof():
         pr.read()
 
 
+def test_stage_complete_records_each_exception_once():
+    # A stage failed with an exception, giving no work item result.
+    wi = PipelineWorkItem(None)
+    ex1 = RuntimeError("Test stage failure 1.")
+    wi.stage_complete(stage_num=0, wi=wi, ex=ex1)
+    assert wi.exceptions == [ex1]
+    # A later stage's work item result holds its own exception.
+    wi_from_stage = PipelineWorkItem(None)
+    ex2 = RuntimeError("Test stage failure 2.")
+    wi_from_stage.append_exception(ex2)
+    wi.stage_complete(stage_num=1, wi=wi_from_stage, ex=None)
+    assert wi.exceptions == [ex1, ex2]
+
+
 def test_pipe_io_connection_many(tmp_path: Path):
     seed = bytes([0xDB, 0x9E, 0xEC, 0x45])
     seed = establish_random_seed(tmp_path=tmp_path, random_seed=seed)
