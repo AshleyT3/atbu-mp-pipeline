@@ -444,13 +444,17 @@ class PipeConnectionIO(io.RawIOBase):
                     f"Expecting msg.data to be bytes or bytearray but got {type(msg.data)}"
                 )
             return msg.data
-        except EOFError:
+        except EOFError as ex:
             if _is_very_verbose_logging():
                 logging.debug(
                     f"PipeConnectionIO.read: fileno={self._cached_fileno} EOFError."
                 )
-            # Sender closes while we wait.
-            return bytes()
+            # The sender closed the pipe without sending its final data (see
+            # write_eof), such as when its process stopped. The data is incomplete.
+            raise PipeConnectionClosedBeforeEof(
+                f"PipeConnectionIO.read: fileno={self._cached_fileno} "
+                f"The sender closed the pipe before sending its final data."
+            ) from ex
         except Exception as ex:
             logging.error(
                 f"PipeConnectionIO.read: fileno={self._cached_fileno} "
@@ -827,6 +831,9 @@ class MultiprocessingPipeline:
         self._wi_to_fut_cond = multiprocessing.Condition()
         self._thread_exec = ThreadPoolExecutor(thread_name_prefix=f"MpPipeline-{name}")
         self._pl_worker_future = None
+        # The exception that stopped the pipeline worker, if any. Protected by
+        # _wi_to_fut_cond.
+        self._pl_worker_failure: Exception = None
         self._input_queue_lock = multiprocessing.Lock()
         self._input_queue_fut: Future = None
         self._pl_input_queue = queue.Queue()  # Accessed in parent only.
@@ -894,21 +901,39 @@ class MultiprocessingPipeline:
                 if len(self._wi_to_wifut) == 0:
                     break
                 self._wi_to_fut_cond.wait()
-        self._internal_submit(None)
-        self._pl_worker_future.result()
+        if self._pl_worker_failure is None:
+            self._internal_submit(None)
+        # If the pipeline worker failed, its exception was already given to
+        # each pending work item (see _fail_all_pending).
+        concurrent.futures.wait(fs=[self._pl_worker_future])
         self._pl_worker_future = None
         if self._process_exec is not None:
             self._process_exec.shutdown()
+        if self._process_exec2 is not None:
+            self._process_exec2.shutdown()
         if self._thread_exec is not None:
             self._thread_exec.shutdown()
 
     def _fail_all_pending(self, ex: Exception):
+        """Called when the pipeline worker stops due to an exception. Fails all
+        pending work items, and any work items submitted later, with that
+        exception.
+        """
+        # Close this process's ends of all pipe connections. A stage writing to
+        # a pipe whose reader is gone then gets an error rather than waiting.
+        for conn in self._fut_to_pipe_conn.values():
+            conn.close()
+        self._fut_to_pipe_conn.clear()
         wi: PipelineWorkItem
-        for wi, wifut in self._wi_to_wifut.items():
-            if wifut.done():
-                continue
-            wi.append_exception(ex)
-            wifut.set_exception(ex)
+        with self._wi_to_fut_cond:
+            self._pl_worker_failure = ex
+            for wi, wifut in self._wi_to_wifut.items():
+                if wifut.done():
+                    continue
+                wi.append_exception(ex)
+                wifut.set_exception(ex)
+            self._wi_to_wifut.clear()
+            self._wi_to_fut_cond.notify_all()
 
     def _is_wi_still_running(
         self,
@@ -1404,9 +1429,16 @@ class MultiprocessingPipeline:
         #
         wi.increment_stage()
         next_stage = self._stages[wi.cur_stage]
-        fut_r = self._submit_to_stage(
-            stage=next_stage, wi=wi, pipe_conn=conn_r, use_second_pool=True
-        )
+        try:
+            fut_r = self._submit_to_stage(
+                stage=next_stage, wi=wi, pipe_conn=conn_r, use_second_pool=True
+            )
+        except Exception:
+            # The reader stage did not start. Close this process's ends of the
+            # pipe so the writer stage gets an error rather than waiting.
+            conn_r.close()
+            conn_w.close()
+            raise
         self._log_state(
             ctx_str="dual stage submission", futs_of_interest=set([fut_w, fut_r])
         )
@@ -1457,7 +1489,14 @@ class MultiprocessingPipeline:
 
         # Track until all stages complete for work item.
         wi_fut = Future()
-        self._wi_to_wifut[work_item] = wi_fut
+        with self._wi_to_fut_cond:
+            if self._pl_worker_failure is not None:
+                # The pipeline worker has stopped, nothing will run this work item.
+                if work_item is not None:
+                    work_item.append_exception(self._pl_worker_failure)
+                wi_fut.set_exception(self._pl_worker_failure)
+                return wi_fut
+            self._wi_to_wifut[work_item] = wi_fut
 
         self._pl_input_queue.put(work_item)
         with self._input_queue_lock:

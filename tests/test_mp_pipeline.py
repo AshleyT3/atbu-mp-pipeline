@@ -21,10 +21,18 @@ import random
 from random import randint
 import logging
 import concurrent.futures
-from concurrent.futures import ALL_COMPLETED, Future, ProcessPoolExecutor
+from concurrent.futures import (
+    ALL_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+)
 import pytest
 
-from atbu.mp_pipeline.exception import PipeConnectionAlreadyEof
+from atbu.mp_pipeline.exception import (
+    PipeConnectionAlreadyEof,
+    PipeConnectionClosedBeforeEof,
+)
 from atbu.mp_pipeline.mp_pipeline import (
     MultiprocessingPipeline,
     PipeConnectionIO,
@@ -263,6 +271,17 @@ def test_pipe_io_connection_basic(tmp_path: Path):
     assert r == expected
 
 
+def test_pipe_io_connection_closed_before_eof():
+    pr, pw = PipeConnectionIO.create_reader_writer_pair()
+    pw.write(b"abc")
+    # The writer goes away without calling write_eof, such as when its process
+    # stops. Close the underlying connection as that would.
+    pw.c.close()
+    assert pr.read() == b"abc"
+    with pytest.raises(PipeConnectionClosedBeforeEof):
+        pr.read()
+
+
 def test_pipe_io_connection_many(tmp_path: Path):
     seed = bytes([0xDB, 0x9E, 0xEC, 0x45])
     seed = establish_random_seed(tmp_path=tmp_path, random_seed=seed)
@@ -444,3 +463,89 @@ def test_mp_pipeline_producer_consumer(tmp_path: Path):
         assert r_wi.producer_data == r_wi.consumer_data
     mpp.shutdown()
     assert mpp.was_graceful_shutdown
+
+
+class BrokenPoolWorkItem(PipelineWorkItem):
+    def __init__(self, is_reader_crash: bool) -> None:
+        super().__init__(auto_copy_attr=False)
+        self.is_reader_crash = is_reader_crash
+
+
+class LargeWriterPipelineSubprocessStage(SubprocessPipelineStage):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def is_for_stage(self, pwi: BrokenPoolWorkItem) -> bool:
+        return True
+
+    @property
+    def is_pipe_with_next_stage(self):
+        return True
+
+    def perform_stage_work(
+        self,
+        pwi: BrokenPoolWorkItem,
+        **kwargs,
+    ):
+        # More data than the pipe holds, so the writer waits for a reader.
+        chunk = os.urandom(1024 * 1024)
+        for _ in range(16):
+            pwi.pipe_conn.send_bytes(chunk)
+        return pwi
+
+
+class CrashingReaderPipelineSubprocessStage(SubprocessPipelineStage):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def is_for_stage(self, pwi: BrokenPoolWorkItem) -> bool:
+        return True
+
+    def perform_stage_work(
+        self,
+        pwi: BrokenPoolWorkItem,
+        **kwargs,
+    ):
+        if pwi.is_reader_crash:
+            # Simulate a worker process that stops abruptly, which makes its
+            # ProcessPoolExecutor unusable.
+            os._exit(1)
+        while pwi.pipe_conn.recv_bytes():
+            pass
+        return pwi
+
+
+def wait_for_failed_work_item(fut: Future, wi: PipelineWorkItem):
+    # A failed work item's Future either returns the work item or raises its
+    # exception. Not finishing in time (TimeoutError) means the test failed.
+    try:
+        fut.result(timeout=60)
+    except TimeoutError:
+        raise
+    except Exception:
+        pass
+    assert wi.is_failed
+
+
+def test_mp_pipeline_broken_pool_fails_without_hang(tmp_path: Path):
+    mpp = MultiprocessingPipeline(
+        name="test_mp_pipeline_broken_pool_fails_without_hang",
+        stages=[
+            LargeWriterPipelineSubprocessStage(),
+            CrashingReaderPipelineSubprocessStage(),
+        ],
+        max_simultaneous_work_items=2,
+    )
+    # The reader's worker process stops, breaking the second process pool.
+    wi1 = BrokenPoolWorkItem(is_reader_crash=True)
+    wait_for_failed_work_item(mpp.submit(wi1), wi1)
+    # The reader stage can no longer be started.
+    wi2 = BrokenPoolWorkItem(is_reader_crash=False)
+    wait_for_failed_work_item(mpp.submit(wi2), wi2)
+    # Work submitted after the pipeline has stopped fails rather than waiting.
+    wi3 = BrokenPoolWorkItem(is_reader_crash=False)
+    wait_for_failed_work_item(mpp.submit(wi3), wi3)
+    # Shutdown completes: no work item or writer stage is left waiting.
+    shutdown_fut = ThreadPoolExecutor(max_workers=1).submit(mpp.shutdown)
+    shutdown_fut.result(timeout=60)
+    assert not mpp.was_graceful_shutdown
