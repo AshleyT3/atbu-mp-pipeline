@@ -392,6 +392,26 @@ def remove_created_logging_handlers():
 
 _LAST_INITIALIZE_ARGS = None
 
+class _ConsoleVerbosityFilter(logging.Filter):
+    """Filter console output by verbosity level. A log record can specify the
+    verbosity level it requires for console output using the 'extra' argument
+    of a logging call, for example:
+
+        logging.info("Some detail.", extra={"verbosity": 1})
+
+    The record is output to the console only if the global verbosity level
+    (see :func:`get_verbosity_level`) is at least that level, or if logging
+    is more detailed than the record's level (e.g., DEBUG logging outputs all
+    INFO records). A record which does not specify a verbosity level is always
+    output.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if logging.getLogger().getEffectiveLevel() < record.levelno:
+            return True
+        return getattr(record, "verbosity", 0) <= get_verbosity_level()
+
+
 def initialize_logging(
     logfile,
     loglevel,
@@ -415,7 +435,10 @@ def initialize_logging(
             The meaning of added verbosity for values greater than zero is
             app-defined by the process/subprocess calling
             :func:`get_verbosity_level` and taking desired action, often to log
-            more than otherwise at the given Python logging level.
+            more than otherwise at the given Python logging level. A log record
+            can also specify the verbosity level it requires for console output
+            (see :class:`_ConsoleVerbosityFilter`). Log file output is not
+            affected by the verbosity level.
         log_console_detail (bool): If True, prefix console output with detailed
             timestamps and other information otherwise relegated to the logfile
             output.
@@ -457,6 +480,7 @@ def initialize_logging(
     # Console output.
     stream_handler = logging.StreamHandler(stream=sys.stdout)
     stream_handler.setLevel(console_log_level)
+    stream_handler.addFilter(_ConsoleVerbosityFilter())
     if log_console_detail:
         stream_handler.setFormatter(detailed_formatter)
     handlers += (stream_handler,)
