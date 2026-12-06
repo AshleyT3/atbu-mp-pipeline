@@ -292,7 +292,9 @@ def _start_global_queue_listener(*logging_handlers):
             f"parent_queue_listener already started."
         )
     _PARENT_QUEUE_LISTENER = logging.handlers.QueueListener(
-        _GLOBAL_CONTEXT.global_logging_queue, *logging_handlers
+        _GLOBAL_CONTEXT.global_logging_queue,
+        *logging_handlers,
+        respect_handler_level=True,
     )
     _track_logging_handler(*logging_handlers)
     _PARENT_QUEUE_LISTENER.start()
@@ -400,23 +402,40 @@ class _ConsoleVerbosityFilter(logging.Filter):
         logging.info("Some detail.", extra={"verbosity": 1})
 
     The record is output to the console only if the global verbosity level
-    (see :func:`get_verbosity_level`) is at least that level, or if logging
-    is more detailed than the record's level (e.g., DEBUG logging outputs all
-    INFO records). A record which does not specify a verbosity level is always
-    output.
+    (see :func:`get_verbosity_level`) is at least that level, or if console
+    logging is more detailed than the record's level (e.g., DEBUG console
+    logging outputs all INFO records). A record which does not specify a
+    verbosity level is always output.
+
+    Args:
+        console_log_level (int): The console's Python logging level.
     """
 
+    def __init__(self, console_log_level: int):
+        super().__init__()
+        self.console_log_level = console_log_level
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if logging.getLogger().getEffectiveLevel() < record.levelno:
+        if self.console_log_level < record.levelno:
             return True
         return getattr(record, "verbosity", 0) <= get_verbosity_level()
+
+
+def _to_level_number(level) -> int:
+    if isinstance(level, int):
+        return level
+    level_number = logging.getLevelName(level)
+    if not isinstance(level_number, int):
+        raise ValueError(f"Unknown logging level: {level}")
+    return level_number
 
 
 def initialize_logging(
     logfile,
     loglevel,
     verbosity_level,
-    log_console_detail
+    log_console_detail,
+    console_loglevel=None,
 ):
     """Initialize global multiprocessing shared logging.
 
@@ -442,6 +461,8 @@ def initialize_logging(
         log_console_detail (bool): If True, prefix console output with detailed
             timestamps and other information otherwise relegated to the logfile
             output.
+        console_loglevel (str): The Python logging level for console output.
+            If None, console output uses `loglevel`.
 
     Raises:
         GlobalContextNotSet: The `global_init` or subprocess initialization
@@ -462,6 +483,14 @@ def initialize_logging(
         _GLOBAL_CONTEXT.global_logging_level = loglevel
     if verbosity_level is not None:
         _GLOBAL_CONTEXT.global_verbosity_level = verbosity_level
+    if console_loglevel is not None:
+        console_log_level = _to_level_number(console_loglevel)
+        # Log records must be at least as detailed as the most detailed
+        # output, console or file.
+        _GLOBAL_CONTEXT.global_logging_level = min(
+            _to_level_number(_GLOBAL_CONTEXT.global_logging_level),
+            console_log_level,
+        )
 
     detailed_formatter = logging.Formatter(
         fmt=(
@@ -480,7 +509,9 @@ def initialize_logging(
     # Console output.
     stream_handler = logging.StreamHandler(stream=sys.stdout)
     stream_handler.setLevel(console_log_level)
-    stream_handler.addFilter(_ConsoleVerbosityFilter())
+    stream_handler.addFilter(
+        _ConsoleVerbosityFilter(_to_level_number(console_log_level))
+    )
     if log_console_detail:
         stream_handler.setFormatter(detailed_formatter)
     handlers += (stream_handler,)
